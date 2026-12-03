@@ -1,5 +1,7 @@
+import re
 from asyncio import timeout
 from collections import OrderedDict
+from logging import getLogger
 from time import monotonic
 from typing import Any, NoReturn
 
@@ -7,6 +9,8 @@ import httpx
 from fastapi import HTTPException, status
 
 from app.schemas.books import BookListResponse, BookResponse
+
+logger = getLogger(__name__)
 
 GUTENDEX_BASE_URL = "https://gutendex.com"
 GUTENDEX_TIMEOUT = httpx.Timeout(60.0, connect=10.0)
@@ -23,6 +27,41 @@ _DOWNLOAD_MIME_PREFERENCE = (
     "text/html",
     "text/html; charset=utf-8",
 )
+
+
+_FORBIDDEN_HEADER_PATTERNS = {
+    "server": r"cloudflare|nginx|apache|cloudfront|gunicorn|uvicorn",
+    "content-type": r"application/(?:json|problem\+json|octet-stream)|text/(?:html|plain)",
+    "cf-ray": r"[a-f0-9]{16,32}(?:-[a-z]{3})?",
+    "cf-mitigated": r"challenge",
+    "cf-cache-status": r"HIT|MISS|DYNAMIC|BYPASS|EXPIRED|STALE|REVALIDATED|UPDATING",
+    "retry-after": r"[0-9]{1,10}",
+}
+_FORBIDDEN_BODY_MARKERS = re.compile(
+    r"\b(?:sorry, you have been blocked|you are unable to access|attention required|"
+    r"just a moment|access denied|request blocked|forbidden|captcha|"
+    r"(?:error(?: code)?|code)\s*[:#]?\s*(?:403|1006|1007|1008|1010|1015|1020))\b",
+    re.IGNORECASE,
+)
+
+
+def _log_forbidden_response(response: httpx.Response) -> None:
+    headers = {}
+    for name, pattern in _FORBIDDEN_HEADER_PATTERNS.items():
+        value = response.headers.get(name, "").split(";", 1)[0].strip()
+        if name == "server":
+            value = value.split("/", 1)[0]
+        if re.fullmatch(pattern, value, re.IGNORECASE):
+            headers[name] = value
+
+    body = response.content[:16384].decode("utf-8", errors="replace")
+    text = " ".join(re.sub(r"<[^>]*>", " ", body).split())
+    excerpts = dict.fromkeys(_FORBIDDEN_BODY_MARKERS.findall(text))
+    snippet = " | ".join(excerpts)[:200] or "sem mensagem de bloqueio reconhecível"
+    logger.warning(
+        "Gutendex recusou a consulta: status=%s headers=%s corpo=%s",
+        response.status_code, headers, snippet,
+    )
 
 
 def _pick_cover_url(formats: dict[str, str]) -> str | None:
@@ -143,6 +182,9 @@ async def _get_json(path: str, params: dict[str, Any] | None = None) -> dict[str
     except httpx.HTTPStatusError as exc:
         upstream_status = exc.response.status_code
 
+        if upstream_status == status.HTTP_403_FORBIDDEN:
+            _log_forbidden_response(exc.response)
+
         if upstream_status == status.HTTP_404_NOT_FOUND:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -203,3 +245,4 @@ async def fetch_book_by_id(book_id: int) -> BookResponse:
         return normalize_book(raw)
     except (KeyError, TypeError, AttributeError, ValueError):
         _raise_service_unavailable(INVALID_PAYLOAD_MESSAGE)
+chor
