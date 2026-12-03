@@ -8,6 +8,10 @@ class BookResponse(BaseModel):
         default_factory=list,
         description="Lista com os nomes dos autores",
     )
+    descricao: list[str] = Field(
+        default_factory=list,
+        description="Resumos disponíveis no Gutendex",
+    )
     url_capa: str | None = Field(
         default=None,
         description="URL da capa em image/jpeg, quando disponível",

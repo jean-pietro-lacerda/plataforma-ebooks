@@ -20,7 +20,7 @@ export function Catalogo() {
   const query = new URLSearchParams({ page: String(page) });
   if (search) query.set('search', search);
   if (topic) query.set('topic', topic);
-  const { data, loading, error, reload } = useApiData('/books?' + query);
+  const { data, loading, error, reload } = useApiData('/books?' + query, 12_000);
 
   function update(name, value) {
     setParameters((previous) => {
@@ -63,7 +63,7 @@ export function Catalogo() {
           <p role="status">{data.count} livro(s) encontrado(s).</p>
           {data.results.length === 0 && <p>Nenhum livro encontrado para esta pesquisa.</p>}
           <div className={styles.gradeLivros}>
-            {data.results.map((livro) => <LivroCard key={livro.id} id={livro.id} titulo={livro.titulo} capaUrl={livro.url_capa} />)}
+            {data.results.map((livro) => <LivroCard key={livro.id} livro={livro} />)}
           </div>
           <nav className={styles.paginacao} aria-label="Páginas do catálogo">
             <button type="button" className={styles.botao} disabled={!data.previous || page === 1} onClick={() => update('page', String(page - 1))}>Anterior</button>
