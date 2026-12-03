@@ -245,4 +245,3 @@ async def fetch_book_by_id(book_id: int) -> BookResponse:
         return normalize_book(raw)
     except (KeyError, TypeError, AttributeError, ValueError):
         _raise_service_unavailable(INVALID_PAYLOAD_MESSAGE)
-chor
