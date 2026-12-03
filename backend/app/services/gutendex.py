@@ -1,3 +1,6 @@
+from asyncio import timeout
+from collections import OrderedDict
+from time import monotonic
 from typing import Any, NoReturn
 
 import httpx
@@ -7,6 +10,11 @@ from app.schemas.books import BookListResponse, BookResponse
 
 GUTENDEX_BASE_URL = "https://gutendex.com"
 GUTENDEX_TIMEOUT = httpx.Timeout(60.0, connect=10.0)
+BOOK_REQUEST_TIMEOUT = 10.0
+CATALOG_TOPIC_RETRY_AFTER = 4.0
+CATALOG_CACHE_TTL = 300
+CATALOG_CACHE_SIZE = 128
+_catalog_cache: OrderedDict[str, tuple[float, BookListResponse]] = OrderedDict()
 
 INVALID_PAYLOAD_MESSAGE = "O serviço de livros (Gutendex) retornou uma resposta inválida."
 
@@ -18,7 +26,10 @@ _DOWNLOAD_MIME_PREFERENCE = (
 
 
 def _pick_cover_url(formats: dict[str, str]) -> str | None:
-    return formats.get("image/jpeg")
+    url = formats.get("image/jpeg")
+    if url and url.startswith("https://www.gutenberg.org/cache/epub/"):
+        return url.replace("https://www.gutenberg.org/", "https://gutenberg.pglaf.org/", 1)
+    return url
 
 
 def _pick_download_url(formats: dict[str, str]) -> str | None:
@@ -59,10 +70,18 @@ def normalize_book(raw: dict[str, Any]) -> BookResponse:
         if author.get("name")
     ]
 
+    summaries = raw.get("summaries")
+    descricao = (
+        [summary.strip() for summary in summaries if isinstance(summary, str) and summary.strip()]
+        if isinstance(summaries, list)
+        else []
+    )
+
     return BookResponse(
         id=raw["id"],
         titulo=raw.get("title") or "Sem título",
         autores=authors,
+        descricao=descricao,
         url_capa=_pick_cover_url(formats),
         link_download=_pick_download_url(formats),
         url_pagina_oficial=f"https://www.gutenberg.org/ebooks/{raw['id']}",
@@ -95,18 +114,27 @@ async def _get_json(path: str, params: dict[str, Any] | None = None) -> dict[str
     url = f"{GUTENDEX_BASE_URL}{path}"
 
     try:
-        async with httpx.AsyncClient(timeout=GUTENDEX_TIMEOUT) as client:
-            response = await client.get(url, params=params or None)
-            response.raise_for_status()
-            data = response.json()
-            if not isinstance(data, dict):
-                raise ValueError("Objeto JSON esperado na resposta externa")
-            return data
+        async with timeout(BOOK_REQUEST_TIMEOUT):
+            async with httpx.AsyncClient(timeout=GUTENDEX_TIMEOUT) as client:
+                if path == "/books/" and params and "topic" in params and len(params) > 1:
+                    try:
+                        async with timeout(CATALOG_TOPIC_RETRY_AFTER):
+                            response = await client.get(url, params=params)
+                    except (TimeoutError, httpx.TimeoutException):
+                        reordered_params = dict(reversed(tuple(params.items())))
+                        response = await client.get(url, params=reordered_params)
+                else:
+                    response = await client.get(url, params=params or None)
+        response.raise_for_status()
+        data = response.json()
+        if not isinstance(data, dict):
+            raise ValueError("Objeto JSON esperado na resposta externa")
+        return data
 
     except ValueError:
         _raise_service_unavailable(INVALID_PAYLOAD_MESSAGE)
 
-    except httpx.TimeoutException:
+    except (TimeoutError, httpx.TimeoutException):
         _raise_service_unavailable(
             "O serviço de livros (Gutendex) demorou demais para responder. "
             "Tente novamente em instantes."
@@ -143,14 +171,33 @@ async def _get_json(path: str, params: dict[str, Any] | None = None) -> dict[str
 
 
 async def fetch_books(params: dict[str, Any] | None = None) -> BookListResponse:
+    query_key = str(httpx.QueryParams(dict(sorted((params or {}).items()))))
+    cached = _catalog_cache.get(query_key)
+    if cached and cached[0] > monotonic():
+        _catalog_cache.move_to_end(query_key)
+        return cached[1]
+
     raw = await _get_json("/books/", params=params)
     try:
-        return normalize_book_list(raw)
+        books = normalize_book_list(raw)
     except (KeyError, TypeError, AttributeError, ValueError):
         _raise_service_unavailable(INVALID_PAYLOAD_MESSAGE)
 
+    _catalog_cache[query_key] = (monotonic() + CATALOG_CACHE_TTL, books)
+    _catalog_cache.move_to_end(query_key)
+    if len(_catalog_cache) > CATALOG_CACHE_SIZE:
+        _catalog_cache.popitem(last=False)
+    return books
+
 
 async def fetch_book_by_id(book_id: int) -> BookResponse:
+    now = monotonic()
+    for expires_at, catalog in reversed(_catalog_cache.values()):
+        if expires_at > now:
+            for book in catalog.results:
+                if book.id == book_id:
+                    return book
+
     raw = await _get_json(f"/books/{book_id}/")
     try:
         return normalize_book(raw)

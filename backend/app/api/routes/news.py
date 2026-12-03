@@ -10,7 +10,13 @@ from app.core.config import settings
 from app.db.database import get_db
 from app.models.news import Noticia
 from app.schemas.news import NewsCreate, NewsResponse, NewsUpdate
-from app.services.news import apply_news_changes, save_image
+from app.services.news import (
+    CLOUDINARY_PREFIX,
+    apply_news_changes,
+    discard_image,
+    fetch_cloudinary_image,
+    save_image,
+)
 
 router = APIRouter(prefix="/news", tags=["Notícias"])
 admin_only = [Depends(get_current_admin)]
@@ -79,15 +85,15 @@ def delete_news(news_id: int, db: Session = Depends(get_db)):
 def upload_image(news_id: int, file: UploadFile, db: Session = Depends(get_db)):
     news = find_news(db, news_id)
     try:
-        path = save_image(file)
+        reference = save_image(file)
     finally:
         file.file.close()
-    news.imagem_path = path.name
+    news.imagem_path = reference
     try:
         db.commit()
     except Exception:
         db.rollback()
-        path.unlink(missing_ok=True)
+        discard_image(reference)
         raise
     db.refresh(news)
     return news
@@ -96,9 +102,13 @@ def upload_image(news_id: int, file: UploadFile, db: Session = Depends(get_db)):
 @router.get("/{news_id}/image")
 def get_image(news_id: int, db: Session = Depends(get_db)):
     news = find_news(db, news_id, public=True)
+    headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+    if news.imagem_path and news.imagem_path.startswith(CLOUDINARY_PREFIX):
+        content, media_type = fetch_cloudinary_image(news.imagem_path)
+        return Response(content, media_type=media_type, headers=headers)
     if not news.imagem_path or Path(news.imagem_path).name != news.imagem_path:
         raise HTTPException(404, "Imagem não encontrada")
     path = Path(settings.news_upload_dir) / news.imagem_path
     if not path.is_file():
         raise HTTPException(404, "Imagem não encontrada")
-    return FileResponse(path, headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
+    return FileResponse(path, headers=headers)

@@ -1,55 +1,27 @@
 import { useEffect, useState } from 'react';
-import { useParams, Link } from 'react-router-dom';
+import { useLocation, useParams, Link } from 'react-router-dom';
+import { useApiData } from '../../../hooks/useApiData';
 import styles from './LivroDetalhes.module.css';
 
 export function LivroDetalhes() {
   const { id } = useParams();
-  const [resultado, setResultado] = useState(null);
+  const { state } = useLocation();
+  const livroNavegado = state?.livro;
+  const livroDoCatalogo = livroNavegado && String(livroNavegado.id) === id
+    && Array.isArray(livroNavegado.descricao) && Array.isArray(livroNavegado.autores)
+    ? livroNavegado : null;
+  const idValido = /^[1-9]\d*$/.test(id);
+  const { data, loading, error } = useApiData(
+    idValido && !livroDoCatalogo ? `/books/${id}` : null,
+    12_000,
+  );
+  const livro = livroDoCatalogo ?? data;
+  const erro = idValido ? error : 'Livro não encontrado.';
   const [capaIndisponivel, setCapaIndisponivel] = useState(false);
-  const [erro, setErro] = useState('');
 
   useEffect(() => {
-    const controller = new AbortController();
-    setResultado(null);
-    setErro('');
     setCapaIndisponivel(false);
-
-    if (!/^[1-9]\d*$/.test(id)) {
-      setResultado({ id, livro: null });
-      setErro('Livro não encontrado.');
-      return () => controller.abort();
-    }
-
-    const apiUrl = (import.meta.env.VITE_API_URL || 'http://localhost:8000').replace(/\/$/, '');
-
-    async function buscarLivro() {
-      try {
-        const response = await fetch(`${apiUrl}/books/${id}`, { signal: controller.signal });
-        if (!response.ok) {
-          throw new Error(response.status === 404
-            ? 'Livro não encontrado.'
-            : 'Não foi possível carregar o livro. Tente novamente mais tarde.');
-        }
-        const livro = await response.json();
-        if (!controller.signal.aborted) {
-          setResultado({ id, livro });
-        }
-      } catch (error) {
-        if (!controller.signal.aborted) {
-          setResultado({ id, livro: null });
-          setErro(error instanceof TypeError
-            ? 'Não foi possível conectar à biblioteca. Tente novamente mais tarde.'
-            : error.message);
-        }
-      }
-    }
-
-    buscarLivro();
-    return () => controller.abort();
   }, [id]);
-
-  const carregando = resultado?.id !== id;
-  const livro = carregando ? null : resultado.livro;
 
   return (
     <div className={styles.detalhesContainer}>
@@ -57,8 +29,8 @@ export function LivroDetalhes() {
         &lt; voltar
       </Link>
 
-      {carregando && <p role="status">Carregando livro...</p>}
-      {!carregando && erro && <p role="alert">{erro}</p>}
+      {loading && <p role="status">Carregando livro...</p>}
+      {erro && <p role="alert">{erro}</p>}
 
       {livro && (
         <div className={styles.conteudoPrincipal}>
@@ -94,6 +66,11 @@ export function LivroDetalhes() {
 
           <section className={styles.colunaDireita}>
             <h1 className={styles.tituloLivro}>{livro.titulo}</h1>
+            <div className={styles.descricao}>
+              {livro.descricao?.length
+                ? livro.descricao.map((resumo, index) => <p key={index}>{resumo}</p>)
+                : <p>Descrição indisponível.</p>}
+            </div>
           </section>
         </div>
       )}
