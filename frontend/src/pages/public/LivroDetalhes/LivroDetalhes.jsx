@@ -9,6 +9,7 @@ export function LivroDetalhes() {
   const livroNavegado = state?.livro;
   const livroDoCatalogo = livroNavegado && String(livroNavegado.id) === id
     && Array.isArray(livroNavegado.descricao) && Array.isArray(livroNavegado.autores)
+    && livroNavegado.link_download
     ? livroNavegado : null;
   const idValido = /^[1-9]\d*$/.test(id);
   const { data, loading, error } = useApiData(
@@ -16,6 +17,10 @@ export function LivroDetalhes() {
     12_000,
   );
   const livro = livroDoCatalogo ?? data;
+  const leituraNoEspelho = livro?.url_leitura_alternativa;
+  const acesso = leituraNoEspelho ?? livro?.url_pagina_oficial;
+  const download = livro?.link_download_alternativo ?? livro?.link_download;
+  const downloadEpubNoEspelho = livro?.link_download_alternativo?.endsWith('.epub');
   const erro = idValido ? error : 'Livro não encontrado.';
   const [capaIndisponivel, setCapaIndisponivel] = useState(false);
 
@@ -51,17 +56,22 @@ export function LivroDetalhes() {
                 : <p>Autoria não informada.</p>}
             </div>
 
-            {livro.url_pagina_oficial && (
-              <a href={livro.url_pagina_oficial} className={styles.botaoBaixar} target="_blank" rel="noopener noreferrer">
-                Acessar livro
+            {acesso && (
+              <a href={acesso} className={styles.botaoBaixar} target="_blank" rel="noopener noreferrer">
+                {leituraNoEspelho?.endsWith('.html') ? 'Acessar livro (HTML)' : 'Acessar livro'}
               </a>
             )}
-            {livro.link_download && (
-              <a href={livro.link_download} className={styles.botaoBaixar} target="_blank" rel="noopener noreferrer">
-                Abrir versão digital
+            {download && download !== acesso && (
+              <a href={download} className={styles.botaoBaixar} target="_blank" rel="noopener noreferrer">
+                {downloadEpubNoEspelho ? 'Baixar EPUB' : 'Abrir versão digital'}
               </a>
             )}
-            {!livro.url_pagina_oficial && !livro.link_download && <p>Acesso indisponível.</p>}
+            {leituraNoEspelho && livro.url_pagina_oficial && (
+              <a href={livro.url_pagina_oficial} target="_blank" rel="noopener noreferrer">
+                Página oficial do Project Gutenberg
+              </a>
+            )}
+            {!acesso && !download && <p>Acesso indisponível.</p>}
           </aside>
 
           <section className={styles.colunaDireita}>

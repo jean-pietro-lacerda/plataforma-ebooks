@@ -8,16 +8,20 @@ from typing import Any, NoReturn
 import httpx
 from fastapi import HTTPException, status
 
+from app.core.config import settings
 from app.schemas.books import BookListResponse, BookResponse
+from app.services.gutenberg_archive import GUTENBERG_MIRROR, fetch_archive_catalog, fetch_mirror_book
 
 logger = getLogger(__name__)
 
-GUTENDEX_BASE_URL = "https://gutendex.com"
+GUTENDEX_BASE_URL = str(settings.gutendex_base_url).rstrip("/")
 GUTENDEX_TIMEOUT = httpx.Timeout(60.0, connect=10.0)
 BOOK_REQUEST_TIMEOUT = 10.0
 CATALOG_TOPIC_RETRY_AFTER = 4.0
 CATALOG_CACHE_TTL = 300
 CATALOG_CACHE_SIZE = 128
+ARCHIVE_FALLBACK_TTL = 600
+_archive_fallback_until = 0.0
 _catalog_cache: OrderedDict[str, tuple[float, BookListResponse]] = OrderedDict()
 
 INVALID_PAYLOAD_MESSAGE = "O serviço de livros (Gutendex) retornou uma resposta inválida."
@@ -81,6 +85,28 @@ def _pick_download_url(formats: dict[str, str]) -> str | None:
         if mime.startswith("text/html"):
             return url
 
+    return formats.get("text/plain")
+
+
+def _mirror_file_url(url: str | None, book_id: int) -> str | None:
+    if not url:
+        return None
+    base = f"{GUTENBERG_MIRROR}/{book_id}/pg{book_id}"
+    if url.startswith(base + ".") or url.startswith(base + "-"):
+        return url
+    official = f"https://www.gutenberg.org/ebooks/{book_id}"
+    for suffix, mirror_suffix in (
+        (".html.images", "-images.html"),
+        (".epub3.images", "-images-3.epub"),
+        (".epub.images", ".epub"),
+        (".epub.noimages", ".epub"),
+        (".txt.utf-8", ".txt"),
+    ):
+        if url == official + suffix:
+            return base + mirror_suffix
+    generated = f"https://www.gutenberg.org/cache/epub/{book_id}/pg{book_id}"
+    if url == generated + "-images.html":
+        return base + "-images.html"
     return None
 
 
@@ -116,14 +142,28 @@ def normalize_book(raw: dict[str, Any]) -> BookResponse:
         else []
     )
 
+    book_id = raw["id"]
+    download_url = _pick_download_url(formats)
+    reading_url = None
+    for media_type in ("text/html", "text/plain"):
+        for mime, url in formats.items():
+            if mime.split(";", 1)[0] == media_type:
+                reading_url = _mirror_file_url(url, book_id)
+                if reading_url:
+                    break
+        if reading_url:
+            break
+
     return BookResponse(
-        id=raw["id"],
+        id=book_id,
         titulo=raw.get("title") or "Sem título",
         autores=authors,
         descricao=descricao,
         url_capa=_pick_cover_url(formats),
-        link_download=_pick_download_url(formats),
-        url_pagina_oficial=f"https://www.gutenberg.org/ebooks/{raw['id']}",
+        link_download=download_url,
+        url_pagina_oficial=f"https://www.gutenberg.org/ebooks/{book_id}",
+        url_leitura_alternativa=reading_url,
+        link_download_alternativo=_mirror_file_url(download_url, book_id),
     )
 
 
@@ -149,21 +189,41 @@ def _raise_service_unavailable(detail: str) -> NoReturn:
     )
 
 
+async def _get_archive_json(path: str, params: dict[str, Any] | None) -> dict[str, Any]:
+    if path == "/books/":
+        return await fetch_archive_catalog(params)
+    return await fetch_mirror_book(int(path.strip("/").rsplit("/", 1)[1]))
+
+
 async def _get_json(path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    try:
+        async with timeout(BOOK_REQUEST_TIMEOUT):
+            return await _fetch_json(path, params)
+    except (TimeoutError, httpx.TimeoutException):
+        _raise_service_unavailable(
+            "O serviço de livros (Gutendex) demorou demais para responder. "
+            "Tente novamente em instantes."
+        )
+
+
+async def _fetch_json(path: str, params: dict[str, Any] | None) -> dict[str, Any]:
+    global _archive_fallback_until
+    if monotonic() < _archive_fallback_until:
+        return await _get_archive_json(path, params)
+
     url = f"{GUTENDEX_BASE_URL}{path}"
 
     try:
-        async with timeout(BOOK_REQUEST_TIMEOUT):
-            async with httpx.AsyncClient(timeout=GUTENDEX_TIMEOUT) as client:
-                if path == "/books/" and params and "topic" in params and len(params) > 1:
-                    try:
-                        async with timeout(CATALOG_TOPIC_RETRY_AFTER):
-                            response = await client.get(url, params=params)
-                    except (TimeoutError, httpx.TimeoutException):
-                        reordered_params = dict(reversed(tuple(params.items())))
-                        response = await client.get(url, params=reordered_params)
-                else:
-                    response = await client.get(url, params=params or None)
+        async with httpx.AsyncClient(timeout=GUTENDEX_TIMEOUT) as client:
+            if path == "/books/" and params and "topic" in params and len(params) > 1:
+                try:
+                    async with timeout(CATALOG_TOPIC_RETRY_AFTER):
+                        response = await client.get(url, params=params)
+                except (TimeoutError, httpx.TimeoutException):
+                    reordered_params = dict(reversed(tuple(params.items())))
+                    response = await client.get(url, params=reordered_params)
+            else:
+                response = await client.get(url, params=params or None)
         response.raise_for_status()
         data = response.json()
         if not isinstance(data, dict):
@@ -173,17 +233,14 @@ async def _get_json(path: str, params: dict[str, Any] | None = None) -> dict[str
     except ValueError:
         _raise_service_unavailable(INVALID_PAYLOAD_MESSAGE)
 
-    except (TimeoutError, httpx.TimeoutException):
-        _raise_service_unavailable(
-            "O serviço de livros (Gutendex) demorou demais para responder. "
-            "Tente novamente em instantes."
-        )
-
     except httpx.HTTPStatusError as exc:
         upstream_status = exc.response.status_code
 
         if upstream_status == status.HTTP_403_FORBIDDEN:
             _log_forbidden_response(exc.response)
+            if exc.response.headers.get("cf-mitigated", "").lower() == "challenge":
+                _archive_fallback_until = monotonic() + ARCHIVE_FALLBACK_TTL
+                return await _get_archive_json(path, params)
 
         if upstream_status == status.HTTP_404_NOT_FOUND:
             raise HTTPException(
@@ -204,6 +261,9 @@ async def _get_json(path: str, params: dict[str, Any] | None = None) -> dict[str
         _raise_service_unavailable(
             f"O serviço de livros (Gutendex) retornou erro HTTP {upstream_status}."
         )
+
+    except httpx.TimeoutException:
+        raise
 
     except httpx.RequestError:
         _raise_service_unavailable(
@@ -237,7 +297,7 @@ async def fetch_book_by_id(book_id: int) -> BookResponse:
     for expires_at, catalog in reversed(_catalog_cache.values()):
         if expires_at > now:
             for book in catalog.results:
-                if book.id == book_id:
+                if book.id == book_id and book.link_download is not None:
                     return book
 
     raw = await _get_json(f"/books/{book_id}/")

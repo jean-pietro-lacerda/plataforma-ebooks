@@ -1,11 +1,14 @@
 ﻿from pathlib import Path
 
+from pydantic import HttpUrl, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
     database_url: str | None = None
     migrations_database_url: str | None = None
+
+    gutendex_base_url: HttpUrl = HttpUrl("https://gutendex.com")
 
     cors_origins: str = ""
     cloudinary_cloud_name: str = ""
@@ -25,6 +28,14 @@ class Settings(BaseSettings):
         case_sensitive=False,
         extra="ignore"
     )
+
+
+    @field_validator("gutendex_base_url")
+    @classmethod
+    def validate_gutendex_base_url(cls, url: HttpUrl) -> HttpUrl:
+        if any(part is not None for part in (url.username, url.password, url.query, url.fragment)):
+            raise ValueError("Use a URL base do Gutendex sem credenciais, query ou fragmento")
+        return url
 
 
 settings = Settings()
