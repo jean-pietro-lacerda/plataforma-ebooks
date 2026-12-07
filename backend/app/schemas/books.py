@@ -24,6 +24,8 @@ class BookResponse(BaseModel):
         default=None,
         description="Página oficial do livro no Project Gutenberg",
     )
+    url_leitura_alternativa: str | None = None
+    link_download_alternativo: str | None = None
 
 
 class BookListResponse(BaseModel):
